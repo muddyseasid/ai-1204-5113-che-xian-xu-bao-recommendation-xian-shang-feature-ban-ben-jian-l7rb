@@ -1,0 +1,70 @@
+{
+  "dataset_label": "renewal_cross_window_mixed_v1",
+  "description": "跨新旧契约生效窗（2025 ed_v1_2025 / 2026 ed_v2_2026）的混合续保报文：同一批次内保单分属不同投保时点，必须逐单匹配各自生效窗的特征版本。MIX-2025-1001 与 MIX-2026-2001 为同物理量对照对（车龄 4 年 / 1.4 万公里 / 1 次出险 / NCD 0.85 / 保额 16 万），用于验证跨版本分箱不再错位。",
+  "live_envelopes": [
+    {
+      "policy_id": "MIX-2026-2001",
+      "wire_version": "v2",
+      "event_ts": "2026-01-02T08:00:00Z",
+      "region_tier": "T1_METRO",
+      "vehicle_class": "SEDAN_ICE",
+      "coverage_plan": "FULL_COMPREHENSIVE",
+      "raw_logit": 1.2,
+      "payload": {
+        "vehicle": {"vehicle_age_years": 4.0, "annual_km_wan": 1.4},
+        "risk": {"prior_claims_3y": 1, "ncd_factor": 0.85},
+        "policy": {"insured_amount_cny": 160000.0}
+      },
+      "history_events": [12.0, 13.5, 14.0]
+    },
+    {
+      "policy_id": "MIX-2025-1001",
+      "wire_version": "v1",
+      "event_ts": "2025-12-30T10:00:00Z",
+      "region_tier": "T1_METRO",
+      "vehicle_class": "SEDAN_ICE",
+      "coverage_plan": "FULL_COMPREHENSIVE",
+      "raw_logit": 1.2,
+      "payload": {
+        "car_age_months": 48,
+        "claim_cnt_36m": 1,
+        "mileage_km": 14000,
+        "ncd_coef": 0.85,
+        "sum_insured": 160000
+      },
+      "history_events": [12.0, 13.5, 14.0]
+    },
+    {
+      "policy_id": "MIX-2025-1002",
+      "wire_version": "v1",
+      "event_ts": "2025-12-31T23:30:00Z",
+      "region_tier": "T1_METRO",
+      "vehicle_class": "SEDAN_ICE",
+      "coverage_plan": "FULL_COMPREHENSIVE",
+      "raw_logit": -0.3,
+      "payload": {
+        "car_age_months": 96,
+        "claim_cnt_36m": 0,
+        "mileage_km": 9000,
+        "ncd_coef": 0.9,
+        "sum_insured": 150000
+      },
+      "history_events": [9.5]
+    },
+    {
+      "policy_id": "MIX-2026-2002",
+      "wire_version": "v2",
+      "event_ts": "2026-06-15T09:00:00Z",
+      "region_tier": "T1_METRO",
+      "vehicle_class": "SEDAN_ICE",
+      "coverage_plan": "FULL_COMPREHENSIVE",
+      "raw_logit": 0.5,
+      "payload": {
+        "vehicle": {"vehicle_age_years": 8.0, "annual_km_wan": 0.9},
+        "risk": {"prior_claims_3y": 0, "ncd_factor": 0.9},
+        "policy": {"insured_amount_cny": 150000.0}
+      },
+      "history_events": [8.0, 8.5]
+    }
+  ]
+}

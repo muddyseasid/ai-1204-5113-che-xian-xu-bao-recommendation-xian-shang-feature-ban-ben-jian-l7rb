@@ -24,6 +24,7 @@ class DriftThresholds:
     ood_z_threshold: float = 4.5
     ood_distance_threshold: float = 6.5
     ece_bins: int = 10
+    min_sample_size: int = 30
     physical_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     @classmethod
@@ -39,6 +40,7 @@ class DriftThresholds:
             ood_z_threshold=float(raw.get("ood_z_threshold", 4.5)),
             ood_distance_threshold=float(raw.get("ood_distance_threshold", 6.5)),
             ece_bins=int(raw.get("ece_bins", 10)),
+            min_sample_size=max(1, int(raw.get("min_sample_size", 30))),
             physical_bounds=bounds,
         )
 
@@ -115,7 +117,12 @@ class FrameCircuitVerdict:
 
 @dataclass(frozen=True)
 class BatchDriftReport:
-    """批次级分布漂移、特征熔断集合与逐样本 OOD 裁决汇总。"""
+    """批次级分布漂移、特征熔断集合与逐样本 OOD 裁决汇总。
+
+    `sample_guard` 为小样本护栏结论：`OK` 表示样本量满足 `min_sample_size`，
+    PSI 熔断结论可生效；`INSUFFICIENT_SAMPLE` 表示单版样本过少，PSI 指标
+    抖动风险高，熔断结论被抑制并记录在 `suppressed_tripped_features` 中。
+    """
 
     edition_id: str
     config_digest: str
@@ -124,6 +131,10 @@ class BatchDriftReport:
     tripped_features: tuple[str, ...]
     feature_metrics: dict[str, FeatureDriftMetric]
     frame_verdicts: dict[str, FrameCircuitVerdict]
+    sample_count: int = 0
+    min_sample_size: int = 1
+    sample_guard: str = "OK"
+    suppressed_tripped_features: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -134,4 +145,8 @@ class BatchDriftReport:
             "tripped_features": list(self.tripped_features),
             "feature_metrics": {k: v.to_dict() for k, v in self.feature_metrics.items()},
             "frame_verdicts": {k: v.to_dict() for k, v in self.frame_verdicts.items()},
+            "sample_count": self.sample_count,
+            "min_sample_size": self.min_sample_size,
+            "sample_guard": self.sample_guard,
+            "suppressed_tripped_features": list(self.suppressed_tripped_features),
         }

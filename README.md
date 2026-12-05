@@ -9,9 +9,9 @@
 系统由 7 个物理隔离的子包组成严格有向无环图（DAG），跨模块仅通过公开契约（`contracts.py`）与门面（`service.py`）通信：
 
 - `policy_wire_parser` (M1)：`v1`/`v2` 实时续保报文展平、哨兵/超时三态掩码、动态 Padding 拼批不变性汇总、空正样本安全排序指标。
-- `actuarial_schema_map` (M2)：SQLite WAL 核保契约多版本半开生效区间管理、重叠冲突拦截与 `lock_version` 乐观锁升版。
+- `actuarial_schema_map` (M2)：SQLite WAL 核保契约多版本半开生效区间管理、重叠冲突拦截与 `lock_version` 乐观锁升版；跨生效窗混合批次按逐单投保时点（`event_ts`）独立定版。
 - `binning_compat_bridge` (M3)：跨版本字段量纲与分箱桥接、仅历史训练折 Out-of-Fold 目标编码（防数据穿越）、Welford 单趟防除零标准化。
-- `drift_circuit_watch` (M4)：线上分箱 PSI/JSD 分布漂移监测、温度缩放概率校准（降 ECE）、物理边界与标准化距离 OOD 拒识及熔断开关。
+- `drift_circuit_watch` (M4)：按契约版本分组独立计算线上分箱 PSI/JSD 漂移（不混算）、小样本护栏抑制 PSI 噪声硬熔断、温度缩放概率校准（降 ECE）、物理边界与标准化距离 OOD 拒识及熔断开关。
 - `cohort_fallback_bank` (M5)：按 `(地区层级, 车型分类, 险种方案)` 四级静态群体基线兜底回退，并将补全特征重投影至现行契约空间。
 - `underwrite_feat_cache` (M6)：特征派生计算图环检测、基于「契约版本 + 配置摘要 + 分箱摘要 + 图摘要」的特征帧缓存命中与升版失效清退。
 - `renewal_lineage_db` (M7)：SQLite WAL 特征帧血缘版本、降级标记与升版审计事件落账，支持原子 JSON 报告导出。
@@ -38,6 +38,12 @@ PYTHONPATH=src python3 -m insure_rec_features.cli materialize \
   --input sample_data/renewal_realtime_normal.json \
   --db /tmp/insure_rec.db \
   --report-out /tmp/lineage_audit.json
+
+# 跨新旧契约生效窗混合报文：逐单按投保时点定版、分版本独立漂移评估
+PYTHONPATH=src python3 -m insure_rec_features.cli materialize \
+  --input sample_data/renewal_cross_window_mixed.json \
+  --db /tmp/insure_rec_mixed.db \
+  --report-out /tmp/lineage_audit_mixed.json
 
 # 使用乐观锁升级核保契约分箱边界并联动清退旧缓存
 PYTHONPATH=src python3 -m insure_rec_features.cli upgrade-schema \

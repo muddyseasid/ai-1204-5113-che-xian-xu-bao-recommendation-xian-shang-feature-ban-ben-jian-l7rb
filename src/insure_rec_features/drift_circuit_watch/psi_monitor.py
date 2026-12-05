@@ -247,11 +247,22 @@ def evaluate_batch_drift(
     thresholds: DriftThresholds,
     temperature: float = 1.0,
 ) -> BatchDriftReport:
-    """计算批次内所有分箱特征的 PSI/JSD 漂移并生成逐样本熔断与 OOD 拒识裁决。"""
+    """计算批次内所有分箱特征的 PSI/JSD 漂移并生成逐样本熔断与 OOD 拒识裁决。
+
+    小样本护栏：当批次样本量低于 ``thresholds.min_sample_size`` 时，PSI 指标
+    仍照常计算并上报（供观测），但其熔断/告警结论不生效——逐单拆版后单版
+    样本变少，小样本分箱占比的采样噪声足以让 PSI 越过阈值，若放任硬熔断
+    会导致评估结果抖动。被抑制的熔断特征记录在 ``suppressed_tripped_features``
+    中供审计；逐样本 OOD 拒识与缺失降级与样本量无关，不受护栏影响。
+    """
     n = len(frames)
+    min_sample_size = max(1, int(thresholds.min_sample_size))
+    sample_guard = "OK" if n >= min_sample_size else "INSUFFICIENT_SAMPLE"
+    guard_active = sample_guard != "OK"
+
     feature_metrics: dict[str, FeatureDriftMetric] = {}
-    tripped: list[str] = []
-    warned: list[str] = []
+    raw_tripped: list[str] = []
+    raw_warned: list[str] = []
     max_psi = 0.0
 
     for feat, ref_dist in sorted(artifact.reference_bin_distributions.items()):
@@ -266,12 +277,13 @@ def evaluate_batch_drift(
         if psi > max_psi:
             max_psi = psi
 
+        # 指标状态始终反映原始 PSI 阈值判定（观测性），与护栏抑制解耦
         if psi >= thresholds.psi_open:
             f_state = CircuitState.OPEN_FALLBACK
-            tripped.append(feat)
+            raw_tripped.append(feat)
         elif psi >= thresholds.psi_warn:
             f_state = CircuitState.HALF_OPEN_DEGRADED
-            warned.append(feat)
+            raw_warned.append(feat)
         else:
             f_state = CircuitState.CLOSED
 
@@ -282,6 +294,13 @@ def evaluate_batch_drift(
             status=f_state,
             live_distribution=live_dist,
         )
+
+    # 小样本护栏生效时，PSI 熔断/告警结论不进入下游裁决，仅留痕审计
+    tripped: list[str] = [] if guard_active else raw_tripped
+    warned: list[str] = [] if guard_active else raw_warned
+    suppressed_tripped: tuple[str, ...] = (
+        tuple(sorted(raw_tripped)) if guard_active else ()
+    )
 
     tripped_set = frozenset(tripped)
     verdicts: dict[str, FrameCircuitVerdict] = {}
@@ -315,4 +334,8 @@ def evaluate_batch_drift(
         tripped_features=tuple(sorted(tripped)),
         feature_metrics=feature_metrics,
         frame_verdicts=verdicts,
+        sample_count=n,
+        min_sample_size=min_sample_size,
+        sample_guard=sample_guard,
+        suppressed_tripped_features=suppressed_tripped,
     )

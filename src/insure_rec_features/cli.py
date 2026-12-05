@@ -11,7 +11,10 @@ from typing import Any, Mapping, Sequence
 
 from insure_rec_features.actuarial_schema_map.contracts import SchemaEditionSnapshot
 from insure_rec_features.actuarial_schema_map.service import ActuarialSchemaMapService
-from insure_rec_features.binning_compat_bridge.contracts import BinningArtifact
+from insure_rec_features.binning_compat_bridge.contracts import (
+    AlignedFeatureFrame,
+    BinningArtifact,
+)
 from insure_rec_features.binning_compat_bridge.service import BinningCompatBridgeService
 from insure_rec_features.cohort_fallback_bank.service import CohortFallbackBankService
 from insure_rec_features.core.feature_wal_db import (
@@ -19,7 +22,11 @@ from insure_rec_features.core.feature_wal_db import (
     canonical_sha256,
     load_policy_config,
 )
-from insure_rec_features.drift_circuit_watch.contracts import CalibrationSummary
+from insure_rec_features.drift_circuit_watch.contracts import (
+    BatchDriftReport,
+    CalibrationSummary,
+    FrameCircuitVerdict,
+)
 from insure_rec_features.drift_circuit_watch.service import DriftCircuitWatchService
 from insure_rec_features.policy_wire_parser.service import PolicyWireParserService
 from insure_rec_features.renewal_lineage_db.service import RenewalLineageDbService
@@ -114,28 +121,69 @@ class RenewalFeatureOrchestrator:
         event_ts: str | None = None,
         report_out: str | Path | None = None,
     ) -> dict[str, Any]:
-        """执行端到端 M1 -> M2 -> M3 -> M4 -> M5 -> M6 -> M7 续保特征物化流水线。"""
-        active_ts = event_ts or (
-            str(envelopes[0].get("event_ts", self.default_active_ts))
-            if envelopes
-            else self.default_active_ts
-        )
-        edition = self.schema_map.resolve_active_edition(self.contract_family, active_ts)
-        artifact = self.get_or_fit_artifact(edition)
+        """执行端到端 M1 -> M2 -> M3 -> M4 -> M5 -> M6 -> M7 续保特征物化流水线。
 
+        跨新旧契约生效窗的混合报文按「逐单投保时点」定版：每条报文以自身
+        `event_ts`（投保时点）经 M2 半开区间解析各自命中的契约版本，不再
+        共用首单时间定版。批次级 `event_ts` 参数仅作为报文缺失投保时点时
+        的回退（全部缺失时再回退策略默认时点）。不同版本的分箱对齐与漂移
+        评估严格分组独立进行，绝不混算；血缘台账逐单记录实际命中版本。
+        """
         batch_parsed = self.wire_parser.parse_batch(envelopes)
         invariance = self.wire_parser.verify_batch_invariance(envelopes)
-        aligned_frames = self.binning_bridge.align_batch(
-            batch_parsed.records, edition, artifact
-        )
-        drift_report = self.drift_watch.inspect_batch(
-            aligned_frames, artifact, temperature=self.calibration.temperature
-        )
 
-        materialized_outputs: list[dict[str, Any]] = []
-        lineage_ids: list[str] = []
-        for aligned in aligned_frames:
-            verdict = drift_report.frame_verdicts[aligned.policy_id]
+        # 1. 逐单按投保时点解析生效契约版本（保持输入顺序）
+        resolve_plan: list[tuple[str, SchemaEditionSnapshot]] = []
+        for rec in batch_parsed.records:
+            resolve_ts = rec.event_ts or event_ts or self.default_active_ts
+            edition = self.schema_map.resolve_active_edition(self.contract_family, resolve_ts)
+            resolve_plan.append((resolve_ts, edition))
+
+        # 2. 按命中版本分组（首次出现顺序），空批次回退批次时点解析单一版本
+        grouped: dict[str, dict[str, Any]] = {}
+        for idx, (resolve_ts, edition) in enumerate(resolve_plan):
+            bucket = grouped.setdefault(
+                edition.edition_id, {"edition": edition, "indices": []}
+            )
+            bucket["indices"].append(idx)
+        if not grouped:
+            fallback_ts = event_ts or self.default_active_ts
+            edition = self.schema_map.resolve_active_edition(
+                self.contract_family, fallback_ts
+            )
+            grouped[edition.edition_id] = {"edition": edition, "indices": []}
+
+        # 3. 分版本拟合分箱制品、对齐特征帧并独立评估漂移（不混算）
+        edition_artifacts: dict[str, BinningArtifact] = {}
+        drift_reports: dict[str, BatchDriftReport] = {}
+        aligned_by_index: dict[
+            int, tuple[AlignedFeatureFrame, SchemaEditionSnapshot, BinningArtifact]
+        ] = {}
+        verdict_by_policy: dict[str, FrameCircuitVerdict] = {}
+        for edition_id, bucket in grouped.items():
+            edition = bucket["edition"]
+            artifact = self.get_or_fit_artifact(edition)
+            edition_artifacts[edition_id] = artifact
+            group_records = [batch_parsed.records[i] for i in bucket["indices"]]
+            aligned_frames = self.binning_bridge.align_batch(
+                group_records, edition, artifact
+            )
+            report = self.drift_watch.inspect_batch(
+                aligned_frames, artifact, temperature=self.calibration.temperature
+            )
+            drift_reports[edition_id] = report
+            for orig_idx, aligned in zip(bucket["indices"], aligned_frames):
+                aligned_by_index[orig_idx] = (aligned, edition, artifact)
+                verdict_by_policy[aligned.policy_id] = report.frame_verdicts[
+                    aligned.policy_id
+                ]
+
+        # 4. 逐单兜底物化、缓存检索与血缘落账（版本即该单实际命中版本）
+        materialized_outputs: list[dict[str, Any] | None] = [None] * len(resolve_plan)
+        edition_assignments: list[dict[str, Any]] = []
+        for idx, (resolve_ts, _edition) in enumerate(resolve_plan):
+            aligned, edition, artifact = aligned_by_index[idx]
+            verdict = verdict_by_policy[aligned.policy_id]
             input_digest = canonical_sha256(
                 {
                     "aligned": aligned.to_dict(),
@@ -164,15 +212,34 @@ class RenewalFeatureOrchestrator:
                 builder=_build_frame,
             )
             lineage_rec = self.lineage_db.record_materialization(cache_res)
-            lineage_ids.append(lineage_rec.lineage_id)
-            materialized_outputs.append(
+            edition_assignments.append(
                 {
                     "policy_id": aligned.policy_id,
-                    "cache_disposition": cache_res.disposition.value,
-                    "lineage_id": lineage_rec.lineage_id,
-                    "frame": cache_res.frame_payload,
+                    "event_ts": batch_parsed.records[idx].event_ts,
+                    "resolved_event_ts": resolve_ts,
+                    "edition_id": edition.edition_id,
+                    "config_digest": edition.config_digest,
+                    "binning_digest": artifact.binning_digest,
                 }
             )
+            materialized_outputs[idx] = {
+                "policy_id": aligned.policy_id,
+                "edition_id": edition.edition_id,
+                "cache_disposition": cache_res.disposition.value,
+                "lineage_id": lineage_rec.lineage_id,
+                "frame": cache_res.frame_payload,
+            }
+
+        # 5. 汇总输出：单版本批次保留旧版顶层字段，混合批次显式标记并分版本呈现
+        distinct_editions = [bucket["edition"] for bucket in grouped.values()]
+        single_edition = len(distinct_editions) == 1
+        primary_edition = distinct_editions[0] if single_edition else None
+        primary_artifact = (
+            edition_artifacts[primary_edition.edition_id] if primary_edition else None
+        )
+        primary_report = (
+            drift_reports[primary_edition.edition_id] if primary_edition else None
+        )
 
         audit_summary = self.lineage_db.summarize_audit()
         written_report_path: str | None = None
@@ -181,12 +248,21 @@ class RenewalFeatureOrchestrator:
             written_report_path = str(out_path)
 
         return {
-            "edition": edition.to_dict(),
-            "binning_digest": artifact.binning_digest,
+            "edition": primary_edition.to_dict() if primary_edition else None,
+            "binning_digest": (
+                primary_artifact.binning_digest if primary_artifact else None
+            ),
+            "mixed_edition_batch": not single_edition,
+            "editions": [ed.to_dict() for ed in distinct_editions],
+            "edition_assignments": edition_assignments,
             "calibration": self.calibration.to_dict(),
             "batch_invariance": invariance,
-            "drift_report": drift_report.to_dict(),
-            "materialized_frames": materialized_outputs,
+            "drift_report": primary_report.to_dict() if primary_report else None,
+            "drift_reports": {
+                eid: drift_reports[eid].to_dict()
+                for eid in sorted(drift_reports.keys())
+            },
+            "materialized_frames": [item for item in materialized_outputs if item],
             "cache_stats": self.feat_cache.get_stats().to_dict(),
             "lineage_summary": audit_summary.to_dict(),
             "report_path": written_report_path,
